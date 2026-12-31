@@ -1,0 +1,195 @@
+name: diverger-tarjeta
+run-name: diverger-tarjeta ${{ github.sha }}
+
+# Al integrarse la PR de una tarea, su tarjeta pasa a «Hecho» en sus GitHub Projects (HU-EJE-10, ADR 0063 del harness).
+# «En curso» y «En revisión» los pone el job del worker; esto cubre los Projects sin el flujo «Pull request merged».
+#
+# Solo actúa sobre una PR integrada desde una rama diverger/<iniciativa>/<tarea> de este mismo repositorio, nunca desde
+# un fork. No ejecuta nada de la PR: la tarea sale del nombre de la rama, que se comprueba antes de usarlo, y quien mueve
+# la tarjeta es tarjetas.py del núcleo, descargado del harness con un token de la App que solo lee su contenido. El
+# token que escribe en el Project solo puede escribir en los Projects de la organización y leer las issues. Sin el
+# permiso en la App, el job termina bien y lo dice en su resumen: una tarjeta nunca falla una integración.
+
+#
+# push a main y no un evento de la PR (harness#1222 y #1223): con pull_request el job corre en
+# refs/pull/<n>/merge y el environment diverger-app, que solo admite main, lo rechaza antes de empezar; pull_request_target
+# GitHub lo restringe por defecto en los repositorios públicos y el run ni arranca. El push del merge corre en main.
+# El job «pr» busca, sin secretos y solo con lectura, la PR integrada que trajo el commit; «hecho» solo arranca si es la
+# de una rama diverger/ de este mismo repositorio.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rama: ${{ steps.pr.outputs.rama }}
+      numero: ${{ steps.pr.outputs.numero }}
+    steps:
+      - name: PR integrada del commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          datos=$(gh api "repos/$REPO/commits/$SHA/pulls"             --jq "[.[] | select(.merged_at != null and .head.repo.full_name == \"$REPO\" and .base.ref == \"main\")][0] // empty | [.number, .head.ref] | @tsv")
+          if [ -z "$datos" ]; then
+            echo "El commit $SHA no viene de una PR integrada de este repositorio: no hay tarjeta que mover." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "numero=$(cut -f1 <<< "$datos")" >> "$GITHUB_OUTPUT"
+          echo "rama=$(cut -f2 <<< "$datos")" >> "$GITHUB_OUTPUT"
+
+  hecho:
+    needs: pr
+    if: startsWith(needs.pr.outputs.rama, 'diverger/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # La clave de la App es un secreto del environment diverger-app, que solo admite main (G2, harness#660, ADR 0037 del
+    # harness): un workflow subido en otra rama no la lee. deployment: false, porque el job no despliega nada.
+    environment:
+      name: diverger-app
+      deployment: false
+    permissions:
+      contents: read # Solo para leer .diverger/settings.json de la rama base: el idioma de los mensajes.
+    env:
+      RAMA: ${{ needs.pr.outputs.rama }}
+      HARNESS_REF: ${{ vars.DIVERGER_HARNESS_REF || 'main' }}
+    steps:
+      # La rama llega de fuera: se comprueba antes de usarla y nunca se pega en un script.
+      - name: Tarea de la rama
+        id: tarea
+        run: |
+          [[ "$HARNESS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$ ]] || { echo "::error::DIVERGER_HARNESS_REF no es válida"; exit 1; }
+          if [[ "$RAMA" =~ ^diverger/([a-z0-9][a-z0-9-]{0,63})/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$ ]] \
+            && [[ "${BASH_REMATCH[1]}" != reinicio && "${BASH_REMATCH[1]}" != ajustes ]]; then
+            echo "iniciativa=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+            echo "tarea=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "La rama $RAMA no es la de una tarea: no hay tarjeta que mover." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # El commit de main con la PR integrada: el script de la tarjeta y los ajustes son los suyos.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.tarea.outputs.tarea != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .diverger
+            .github/diverger
+
+      - name: Token de lectura del núcleo
+        id: token-nucleo
+        if: steps.tarea.outputs.tarea != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DIVERGER_HARNESS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DIVERGER_HARNESS_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: Diverger-ExP-Harness
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.token-nucleo.outputs.token != ''
+        continue-on-error: true
+        with:
+          repository: ${{ github.repository_owner }}/Diverger-ExP-Harness
+          ref: ${{ env.HARNESS_REF }}
+          token: ${{ steps.token-nucleo.outputs.token }}
+          path: .diverger-nucleo
+          persist-credentials: false
+          sparse-checkout: plugins/diverger/server
+
+      - name: Token del Project
+        id: token-tarjeta
+        if: steps.tarea.outputs.tarea != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DIVERGER_HARNESS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DIVERGER_HARNESS_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: read
+          permission-organization-projects: write
+      - name: Tarjeta a Hecho
+        if: steps.tarea.outputs.tarea != ''
+        env:
+          GH_TOKEN: ${{ steps.token-tarjeta.outputs.token }}
+          INICIATIVA: ${{ steps.tarea.outputs.iniciativa }}
+          TAREA: ${{ steps.tarea.outputs.tarea }}
+          TARJETAS_PY: ${{ github.workspace }}/.diverger-nucleo/plugins/diverger/server/tarjetas.py
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/diverger/worker-tarjeta.sh" done
+          { echo "## diverger-tarjeta $TAREA"; cat "$RUNNER_TEMP/tarjetas"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # La historia hecha (harness#1197): las PR de los workers solo marcan su tarea del plan técnico, así que nadie
+      # cerraba la issue de la historia ni las de sus tareas del backlog, y la retrospectiva, el cierre y la revisión
+      # del sprint no veían nada hecho. historias.py del núcleo las cierra como completadas cuando todas las tareas del
+      # plan de la historia están hechas en la rama base. Un token aparte, que solo escribe en las issues de este
+      # repositorio. Como la tarjeta, nunca falla una integración.
+      - name: Token de las issues
+        id: token-issues
+        if: steps.tarea.outputs.tarea != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DIVERGER_HARNESS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DIVERGER_HARNESS_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+      - name: Historia hecha
+        if: steps.tarea.outputs.tarea != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.token-issues.outputs.token }}
+          INICIATIVA: ${{ steps.tarea.outputs.iniciativa }}
+          TAREA: ${{ steps.tarea.outputs.tarea }}
+          PR: ${{ needs.pr.outputs.numero }}
+          HISTORIAS_PY: ${{ github.workspace }}/.diverger-nucleo/plugins/diverger/server/historias.py
+        run: |
+          if [ ! -f "$HISTORIAS_PY" ] || [ -z "$GH_TOKEN" ]; then
+            echo "Sin el núcleo o sin permiso sobre las issues: la historia de $TAREA no se cierra aquí." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::warning::El número de la PR no es válido"; exit 0; }
+          python3 "$HISTORIAS_PY" --repo "$GITHUB_REPOSITORY" --initiative "$INICIATIVA" --task "$TAREA" --pull "$PR" \
+            --project "$GITHUB_WORKSPACE" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # La tarjeta de la historia hecha (harness#1423): al cerrar la issue de la historia, su tarjeta se quedaba en la
+      # columna en la que la dejó la publicación, y el tablero enseñaba en «Backlog» historias ya cerradas. historias.py
+      # --done-story dice, sin llamar a GitHub, si todas las tareas del plan de la historia están hechas, y entonces
+      # worker-tarjeta.sh la pasa a «Hecho» con el token del Project, como la de la tarea. Con un núcleo anterior no dice
+      # ninguna historia y no se mueve nada. Nunca falla una integración.
+      - name: Tarjeta de la historia a Hecho
+        if: steps.tarea.outputs.tarea != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.token-tarjeta.outputs.token }}
+          INICIATIVA: ${{ steps.tarea.outputs.iniciativa }}
+          TAREA_DEL_PLAN: ${{ steps.tarea.outputs.tarea }}
+          HISTORIAS_PY: ${{ github.workspace }}/.diverger-nucleo/plugins/diverger/server/historias.py
+          TARJETAS_PY: ${{ github.workspace }}/.diverger-nucleo/plugins/diverger/server/tarjetas.py
+        run: |
+          historia=""
+          if [ -f "$HISTORIAS_PY" ]; then
+            historia=$(python3 "$HISTORIAS_PY" --done-story --initiative "$INICIATIVA" --task "$TAREA_DEL_PLAN" \
+              --project "$GITHUB_WORKSPACE" 2> /dev/null | head -n 1)
+          fi
+          if [ -z "$historia" ]; then
+            echo "La historia de $TAREA_DEL_PLAN no está hecha, o el núcleo no lo dice: su tarjeta no se mueve." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          : > "$RUNNER_TEMP/tarjetas"
+          TAREA="$historia" bash "$GITHUB_WORKSPACE/.github/diverger/worker-tarjeta.sh" done
+          { echo "## diverger-tarjeta $historia"; cat "$RUNNER_TEMP/tarjetas"; } >> "$GITHUB_STEP_SUMMARY"
