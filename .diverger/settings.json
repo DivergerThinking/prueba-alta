@@ -1,0 +1,8 @@
+{
+  "mode": "checkpoints",
+  "default_provider": "github",
+  "default_repo": "DivergerThinking/prueba-alta",
+  "github": {
+    "projectTitle": "prueba-alta · ejecución {run}"
+  }
+}
