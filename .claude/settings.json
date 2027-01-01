@@ -1,0 +1,46 @@
+{
+  "extraKnownMarketplaces": {
+    "diverger": {
+      "source": {
+        "source": "github",
+        "repo": "DivergerThinking/Diverger-ExP-Harness",
+        "ref": "diverger--v0.98.3"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "diverger@diverger": true,
+    "diverger-product@diverger": true,
+    "diverger-architect@diverger": true,
+    "diverger-project@diverger": true,
+    "diverger-dev@diverger": true,
+    "diverger-quality@diverger": true,
+    "diverger-ops@diverger": true
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff:*)",
+      "PowerShell(git status)",
+      "PowerShell(git diff:*)",
+      "Bash(npm ci)",
+      "Bash(npm run check)",
+      "Bash(npm test)",
+      "PowerShell(npm ci)",
+      "PowerShell(npm run check)",
+      "PowerShell(npm test)"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git commit --amend:*)",
+      "PowerShell(git push --force:*)",
+      "PowerShell(git push -f:*)",
+      "PowerShell(git commit --amend:*)",
+      "Edit(tests/aceptacion/**)",
+      "Write(tests/aceptacion/**)"
+    ]
+  }
+}
